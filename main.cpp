@@ -6,6 +6,7 @@
 #include "tensor.hpp"
 #include "bitnet.hpp"
 #include "core.hpp"
+#include "viz.hpp"
 
 int main() {
     // 1. Train BPE Tokenizer
@@ -121,11 +122,16 @@ int main() {
             if (probs.at(last, v) > probs.at(last, next_id)) next_id = v;
         }
 
+        viz::draw_node_layers(core, probs, tok, gen_ids);
+        viz::draw_attention_map(core.cache_A, tok, gen_ids);
+        viz::draw_bitnet_circuit("W1_bit (16 -> 32)", core.cache_W1_bit);
+
         gen_ids.push_back(static_cast<uint32_t>(next_id));
         std::cout << "[" << tok.token_str(next_id) << " "
                   << static_cast<int>(probs.at(last, next_id) * 100.0f) << "%] ";
     }
 
     std::cout << "\n\nFull Generated Text:\n> " << tok.decode(gen_ids) << "\n";
+
     return 0;
 }
