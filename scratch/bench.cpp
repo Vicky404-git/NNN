@@ -2,7 +2,7 @@
 #include <iomanip>
 #include <iostream>
 #include <vector>
-#include "../tensor.hpp"
+#include "tensor.hpp"
 
 using Vec2D = std::vector<std::vector<float>>;
 

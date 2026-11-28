@@ -1,6 +1,5 @@
-# Compiled C++ binaries & object files
-nnn
-arr_mul
+# Build outputs & binaries
+build/
 *.o
 *.out
 
@@ -12,4 +11,3 @@ __pycache__/
 .vscode/
 .idea/
 .DS_Store
-neurvana
