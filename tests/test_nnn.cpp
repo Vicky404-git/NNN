@@ -235,6 +235,25 @@ void test_core_gradients_and_causality() {
             EXPECT_NEAR(dX0_ana.at(t, d), num_grad, 2e-3f, "dX0 analytical vs numerical gradient");
         }
     }
+    // Check 4d: RoPE Relative Position Invariance: dot(R_m q, R_n k) == dot(R_{m+5} q, R_{n+5} k)
+    Tensor Q_sample(8, D);
+    Tensor K_sample(8, D);
+    Q_sample.fill_random(0.7f, 123);
+    K_sample.fill_random(0.7f, 456);
+    // Copy row 1 -> row 6 and row 0 -> row 5 (same relative offset: 1 - 0 == 6 - 5 == 1)
+    for (int d = 0; d < D; ++d) {
+        Q_sample.at(6, d) = Q_sample.at(1, d);
+        K_sample.at(5, d) = K_sample.at(0, d);
+    }
+    Tensor Q_rope = NNNCore::apply_rope(Q_sample, false);
+    Tensor K_rope = NNNCore::apply_rope(K_sample, false);
+
+    float dot_1_0 = 0.0f, dot_6_5 = 0.0f;
+    for (int d = 0; d < D; ++d) {
+        dot_1_0 += Q_rope.at(1, d) * K_rope.at(0, d);
+        dot_6_5 += Q_rope.at(6, d) * K_rope.at(5, d);
+    }
+    EXPECT_NEAR(dot_1_0, dot_6_5, 1e-5f, "RoPE dot product depends only on relative token distance");
 }
 
 int main() {

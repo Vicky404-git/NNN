@@ -11,3 +11,6 @@ __pycache__/
 .vscode/
 .idea/
 .DS_Store
+
+# Generated visualizer snapshot
+viz/graph_data.js

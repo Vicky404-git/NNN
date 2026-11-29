@@ -22,43 +22,37 @@ int main() {
     int d_model = 16;
     int hidden_dim = 32;
 
-    // 2. Text Modality Encoder (Token + Position Embeddings) & Text Output Head
+    // 2. Text Modality Encoder (Token Embeddings only — RoPE handles relative positions!)
     Tensor W_tok(vocab_size, d_model);
-    Tensor W_pos(max_seq, d_model);
     Tensor W_head(d_model, vocab_size);
     Tensor b_head(1, vocab_size, 0.0f);
 
     W_tok.fill_random(0.2f, 10);
-    W_pos.fill_random(0.1f, 20);
     W_head.fill_random(0.2f, 30);
 
-    // 3. Universal NNN Core Backbone (Causal Attention + 2-bit BitNet FFN)
+    // 3. Universal NNN Core Backbone (RoPE Causal Attention + 2-bit BitNet FFN)
     NNNCore core(d_model, hidden_dim, 42);
 
-    // Input = tokens[0 .. N-2], Target = tokens[1 .. N-1] (shifted by 1!)
     int T = max_seq - 1;
     std::vector<uint32_t> inputs(full_ids.begin(), full_ids.end() - 1);
     std::vector<uint32_t> targets(full_ids.begin() + 1, full_ids.end());
 
-    std::cout << "Training NNN Core (" << T << " tokens, d_model=" << d_model << ")...\n";
+    std::cout << "Training Neurvana Core with RoPE (" << T << " tokens, d_model=" << d_model << ")...\n";
 
-    // 4. Training Loop (Forward -> Cross-Entropy Loss -> Backward -> SGD)
+    // 4. Training Loop
     float lr = 0.15f;
     for (int epoch = 1; epoch <= 300; ++epoch) {
-        // Encode tokens + positions -> (T x d_model)
         Tensor X0(T, d_model);
         for (int t = 0; t < T; ++t) {
             for (int d = 0; d < d_model; ++d) {
-                X0.at(t, d) = W_tok.at(inputs[t], d) + W_pos.at(t, d);
+                X0.at(t, d) = W_tok.at(inputs[t], d);
             }
         }
 
-        // Core Forward + Text Head
         Tensor H_core = core.forward(X0);
         Tensor logits = add_bias(matmul(H_core, W_head), b_head);
         Tensor probs = softmax(logits);
 
-        // Compute Cross-Entropy Loss & Gradient dLogits
         float loss = 0.0f;
         Tensor dLogits(T, vocab_size, 0.0f);
         for (int t = 0; t < T; ++t) {
@@ -85,14 +79,13 @@ int main() {
             for (int v = 0; v < vocab_size; ++v) b_head.at(0, v) -= lr * dLogits.at(t, v);
         }
 
-        // Backprop through NNN Core (Attention + BitNet STE)
+        // Backprop through NNN Core (RoPE Attention + BitNet STE)
         Tensor dX0 = core.backward(dH_core, lr);
 
-        // Update Token & Position Embeddings
+        // Update Token Embeddings
         for (int t = 0; t < T; ++t) {
             for (int d = 0; d < d_model; ++d) {
                 W_tok.at(inputs[t], d) -= lr * dX0.at(t, d);
-                W_pos.at(t, d) -= lr * dX0.at(t, d);
             }
         }
     }
@@ -100,14 +93,16 @@ int main() {
     // 5. Autoregressive Next-Word Generation!
     std::string prompt = "the network";
     std::vector<uint32_t> gen_ids = tok.encode(prompt);
+    Tensor last_probs;
+    std::vector<uint32_t> last_gen_ids;
 
     std::cout << "\nPrompt: \"" << prompt << "\"\nGenerating next tokens: ";
     for (int step = 0; step < 8; ++step) {
-        int cur_len = std::min(static_cast<int>(gen_ids.size()), max_seq);
+        int cur_len = static_cast<int>(gen_ids.size());
         Tensor X0(cur_len, d_model);
         for (int t = 0; t < cur_len; ++t) {
             for (int d = 0; d < d_model; ++d) {
-                X0.at(t, d) = W_tok.at(gen_ids[t], d) + W_pos.at(t, d);
+                X0.at(t, d) = W_tok.at(gen_ids[t], d);
             }
         }
 
@@ -115,7 +110,6 @@ int main() {
         Tensor logits = add_bias(matmul(H_core, W_head), b_head);
         Tensor probs = softmax(logits);
 
-        // Pick highest-probability next token from the last position
         int last = cur_len - 1;
         int next_id = 0;
         for (int v = 1; v < vocab_size; ++v) {
@@ -124,13 +118,17 @@ int main() {
 
         viz::draw_node_layers(core, probs, tok, gen_ids);
         viz::draw_attention_map(core.cache_A, tok, gen_ids);
-        viz::draw_bitnet_circuit("W1_bit (16 -> 32)", core.cache_W1_bit);
+
+        last_probs = probs;
+        last_gen_ids = gen_ids;
 
         gen_ids.push_back(static_cast<uint32_t>(next_id));
         std::cout << "[" << tok.token_str(next_id) << " "
                   << static_cast<int>(probs.at(last, next_id) * 100.0f) << "%] ";
     }
 
+    viz::draw_bitnet_circuit("W1_bit (16 -> 32)", core.cache_W1_bit);
+    viz::export_web_graph(core, last_probs, tok, last_gen_ids, "viz/graph_data.js", &W_head);
     std::cout << "\n\nFull Generated Text:\n> " << tok.decode(gen_ids) << "\n";
 
     return 0;
