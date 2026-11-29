@@ -42,6 +42,14 @@ struct NNNCore {
           Wv(attn_v.W_fp32) {
         assert(d_model_ % 2 == 0 && "d_model must be even for Rotary Position Embeddings (RoPE)!");
     }
+    
+    void set_quantize(bool q) {
+        attn_q.quantize = q;
+        attn_k.quantize = q;
+        attn_v.quantize = q;
+        ffn_w1.quantize = q;
+        ffn_w2.quantize = q;
+    }
 
     static Tensor apply_rope(const Tensor& X, bool inverse = false) {
         assert(X.cols % 2 == 0 && "RoPE requires an even feature dimension!");

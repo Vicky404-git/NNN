@@ -3,6 +3,7 @@
 #include <iostream>
 #include <string>
 #include <vector>
+#include "bitlinear.hpp"
 #include "bitnet.hpp"
 #include "core.hpp"
 #include "tensor.hpp"
@@ -40,7 +41,6 @@ static int tests_failed = 0;
 void test_tensor_ops() {
     std::cout << "Running test_tensor_ops...\n";
 
-    // Hand-calculated 2x3 * 3x2 matmul
     Tensor A(2, 3);
     A.data = {1.0f, 2.0f, 3.0f,
               4.0f, 5.0f, 6.0f};
@@ -60,7 +60,6 @@ void test_tensor_ops() {
     EXPECT_TRUE(AT.rows == 3 && AT.cols == 2, "transpose dimensions");
     EXPECT_NEAR(AT.at(2, 1), 6.0f, 1e-5f, "transpose element (2,1)");
 
-    // Safe Softmax overflow & sum-to-1 check
     Tensor logits(1, 3);
     logits.data = {1000.0f, 1001.0f, 999.0f};
     Tensor probs = softmax(logits);
@@ -74,7 +73,6 @@ void test_tensor_ops() {
 void test_bitnet_ops() {
     std::cout << "Running test_bitnet_ops...\n";
 
-    // Test packing/unpacking across multiple bytes (9 elements = 3 bytes)
     BitTensor packed_test(3, 3);
     int8_t pattern[9] = {-1, 0, 1, 1, -1, 0, 0, 1, -1};
     for (int i = 0; i < 9; ++i) packed_test.set_trit(i, pattern[i]);
@@ -87,7 +85,6 @@ void test_bitnet_ops() {
     }
     EXPECT_TRUE(pack_ok, "2-bit trit packing/unpacking across byte boundaries");
 
-    // Verify bit_matmul == float matmul with dequantized ternary weights
     Tensor X(3, 5);
     Tensor W_fp(5, 4);
     X.fill_random(0.8f, 11);
@@ -109,6 +106,69 @@ void test_bitnet_ops() {
         max_err = std::max(max_err, std::abs(C_bit.data[i] - C_ref.data[i]));
     }
     EXPECT_NEAR(max_err, 0.0f, 1e-5f, "bit_matmul matches float reference matmul");
+}
+
+// 2B. BITLINEAR (SubLN + PER-TOKEN INT8 ACTIVATIONS + 1.58-BIT TERNARY) TESTS
+void test_bitlinear() {
+    std::cout << "Running test_bitlinear...\n";
+
+    BitLinear layer(6, 4, true, 0.35f, 17);
+    layer.norm_gamma.data = {1.1f, 0.9f, 1.3f, 0.7f, 1.2f, 0.8f};
+
+    Tensor X(3, 6);
+    X.fill_random(0.9f, 31);
+
+    Tensor Y_int = layer.forward(X);
+
+    // Reference: SubLN -> per-token int8 absmax -> float matmul with dequantized ternary weights
+    Tensor X_norm = rmsnorm(X, layer.norm_gamma, layer.eps);
+    Tensor X_hat(3, 6, 0.0f);
+    for (int t = 0; t < 3; ++t) {
+        float max_abs = 0.0f;
+        for (int k = 0; k < 6; ++k) max_abs = std::max(max_abs, std::abs(X_norm.at(t, k)));
+        float q_scale = 127.0f / max_abs;
+        float dq_scale = max_abs / 127.0f;
+        for (int k = 0; k < 6; ++k) {
+            long q = std::max(-127L, std::min(127L, std::lround(X_norm.at(t, k) * q_scale)));
+            X_hat.at(t, k) = static_cast<float>(q) * dq_scale;
+        }
+    }
+    Tensor Y_ref = matmul(X_hat, layer.dequantize_weights());
+
+    float max_err = 0.0f;
+    for (size_t i = 0; i < Y_int.data.size(); ++i) {
+        max_err = std::max(max_err, std::abs(Y_int.data[i] - Y_ref.data[i]));
+    }
+    EXPECT_NEAR(max_err, 0.0f, 1e-5f, "BitLinear int8x1.58-bit kernel matches dequantized reference");
+
+    // Verify STE + SubLN training loop reduces MSE loss and clamps master weights to [-1, 1]
+    Tensor target(3, 4);
+    target.fill_random(0.25f, 41);
+    float initial_loss = 0.0f, final_loss = 0.0f;
+
+    for (int step = 0; step < 30; ++step) {
+        Tensor pred = layer.forward(X);
+        Tensor dY(3, 4);
+        float loss = 0.0f;
+        for (size_t i = 0; i < pred.data.size(); ++i) {
+            float err = pred.data[i] - target.data[i];
+            loss += 0.5f * err * err;
+            dY.data[i] = err;
+        }
+        if (step == 0) initial_loss = loss;
+        final_loss = loss;
+
+        BitLinearGrads grads;
+        layer.backward(dY, grads);
+        layer.step(grads, 0.05f, true);
+    }
+
+    EXPECT_TRUE(final_loss < initial_loss, "BitLinear STE + SubLN training reduces loss");
+    bool clamped = true;
+    for (float w : layer.W_fp32.data) {
+        if (w < -1.0001f || w > 1.0001f) clamped = false;
+    }
+    EXPECT_TRUE(clamped, "BitLinear master shadow weights stay clamped within [-1, 1]");
 }
 
 // 3. BPE TOKENIZER ROUND-TRIP TESTS
@@ -141,9 +201,9 @@ void test_core_gradients_and_causality() {
     const int D = 6;
     const int H = 12;
 
-    NNNCore core(D, H, 99);
+    NNNCore core(D, H, 42);
     Tensor X0(T, D);
-    X0.fill_random(0.5f, 7);
+    X0.fill_random(0.8f, 19);
 
     Tensor Y0 = core.forward(X0);
 
@@ -172,40 +232,45 @@ void test_core_gradients_and_causality() {
     }
     EXPECT_NEAR(past_diff, 0.0f, 1e-6f, "causal isolation: future tokens cannot leak backward");
 
-    // Check 4c: Central finite-difference gradient verification on Wq, Wv, and X0
+    // Check 4c: Central finite-difference gradient verification on attn_q, attn_v, ffn_w1, and X0
+    // Disable quantization step-discontinuities to verify exact analytical STE + SubLN + RoPE graph
+    NNNCore smooth_core = core;
+    smooth_core.set_quantize(false);
+
     Tensor target(T, D);
     target.fill_random(0.3f, 55);
 
-    auto compute_loss = [&](NNNCore& net, const Tensor& inp) -> float {
+    auto compute_loss = [&](NNNCore& net, const Tensor& inp) -> double {
         Tensor out = net.forward(inp);
-        float loss = 0.0f;
+        double loss = 0.0;
         for (size_t i = 0; i < out.data.size(); ++i) {
-            float diff = out.data[i] - target.data[i];
-            loss += 0.5f * diff * diff;
+            double diff = static_cast<double>(out.data[i]) - static_cast<double>(target.data[i]);
+            loss += 0.5 * diff * diff;
         }
         return loss;
     };
 
-    // Analytical backward pass (lr = 1.0f so W_before - W_after == dW)
-    NNNCore net_ana = core;
+    // Use a small step size (test_lr = 1e-2f) so W_fp32 stays strictly inside (-1, 1) without clamping
+    const float test_lr = 1e-2f;
+    NNNCore net_ana = smooth_core;
     Tensor out_ana = net_ana.forward(X0);
     Tensor dOut(T, D);
     for (size_t i = 0; i < out_ana.data.size(); ++i) {
         dOut.data[i] = out_ana.data[i] - target.data[i];
     }
-    Tensor dX0_ana = net_ana.backward(dOut, 1.0f, 0.0f);
+    Tensor dX0_ana = net_ana.backward(dOut, test_lr, 0.0f);
 
     const float eps = 1e-3f;
 
     // Verify dWq
     for (int r = 0; r < D; ++r) {
         for (int c = 0; c < D; ++c) {
-            NNNCore net_p = core;
-            NNNCore net_m = core;
-            net_p.Wq.at(r, c) += eps;
-            net_m.Wq.at(r, c) -= eps;
-            float num_grad = (compute_loss(net_p, X0) - compute_loss(net_m, X0)) / (2.0f * eps);
-            float ana_grad = core.Wq.at(r, c) - net_ana.Wq.at(r, c);
+            NNNCore net_p = smooth_core;
+            NNNCore net_m = smooth_core;
+            net_p.attn_q.W_fp32.at(r, c) += eps;
+            net_m.attn_q.W_fp32.at(r, c) -= eps;
+            float num_grad = static_cast<float>((compute_loss(net_p, X0) - compute_loss(net_m, X0)) / (2.0 * eps));
+            float ana_grad = (smooth_core.attn_q.W_fp32.at(r, c) - net_ana.attn_q.W_fp32.at(r, c)) / test_lr;
             EXPECT_NEAR(ana_grad, num_grad, 2e-3f, "dWq analytical vs numerical gradient");
         }
     }
@@ -213,35 +278,48 @@ void test_core_gradients_and_causality() {
     // Verify dWv
     for (int r = 0; r < D; ++r) {
         for (int c = 0; c < D; ++c) {
-            NNNCore net_p = core;
-            NNNCore net_m = core;
-            net_p.Wv.at(r, c) += eps;
-            net_m.Wv.at(r, c) -= eps;
-            float num_grad = (compute_loss(net_p, X0) - compute_loss(net_m, X0)) / (2.0f * eps);
-            float ana_grad = core.Wv.at(r, c) - net_ana.Wv.at(r, c);
+            NNNCore net_p = smooth_core;
+            NNNCore net_m = smooth_core;
+            net_p.attn_v.W_fp32.at(r, c) += eps;
+            net_m.attn_v.W_fp32.at(r, c) -= eps;
+            float num_grad = static_cast<float>((compute_loss(net_p, X0) - compute_loss(net_m, X0)) / (2.0 * eps));
+            float ana_grad = (smooth_core.attn_v.W_fp32.at(r, c) - net_ana.attn_v.W_fp32.at(r, c)) / test_lr;
             EXPECT_NEAR(ana_grad, num_grad, 2e-3f, "dWv analytical vs numerical gradient");
         }
     }
 
-    // Verify dX0 (propagated through BOTH Attention + BitNet FFN branches)
+    // Verify dW1 (through SubLN + ReLU + FFN)
+    for (int r = 0; r < D; ++r) {
+        for (int c = 0; c < H; ++c) {
+            NNNCore net_p = smooth_core;
+            NNNCore net_m = smooth_core;
+            net_p.ffn_w1.W_fp32.at(r, c) += eps;
+            net_m.ffn_w1.W_fp32.at(r, c) -= eps;
+            float num_grad = static_cast<float>((compute_loss(net_p, X0) - compute_loss(net_m, X0)) / (2.0 * eps));
+            float ana_grad = (smooth_core.ffn_w1.W_fp32.at(r, c) - net_ana.ffn_w1.W_fp32.at(r, c)) / test_lr;
+            EXPECT_NEAR(ana_grad, num_grad, 2e-3f, "dW1 analytical vs numerical gradient");
+        }
+    }
+
+    // Verify dX0 (propagated through BOTH Attention + SubLN FFN branches)
     for (int t = 0; t < T; ++t) {
         for (int d = 0; d < D; ++d) {
             Tensor Xp = X0;
             Tensor Xm = X0;
             Xp.at(t, d) += eps;
             Xm.at(t, d) -= eps;
-            NNNCore net_p = core;
-            NNNCore net_m = core;
-            float num_grad = (compute_loss(net_p, Xp) - compute_loss(net_m, Xm)) / (2.0f * eps);
+            NNNCore net_p = smooth_core;
+            NNNCore net_m = smooth_core;
+            float num_grad = static_cast<float>((compute_loss(net_p, Xp) - compute_loss(net_m, Xm)) / (2.0 * eps));
             EXPECT_NEAR(dX0_ana.at(t, d), num_grad, 2e-3f, "dX0 analytical vs numerical gradient");
         }
     }
-    // Check 4d: RoPE Relative Position Invariance: dot(R_m q, R_n k) == dot(R_{m+5} q, R_{n+5} k)
+
+    // Check 4d: RoPE Relative Position Invariance
     Tensor Q_sample(8, D);
     Tensor K_sample(8, D);
     Q_sample.fill_random(0.7f, 123);
     K_sample.fill_random(0.7f, 456);
-    // Copy row 1 -> row 6 and row 0 -> row 5 (same relative offset: 1 - 0 == 6 - 5 == 1)
     for (int d = 0; d < D; ++d) {
         Q_sample.at(6, d) = Q_sample.at(1, d);
         K_sample.at(5, d) = K_sample.at(0, d);
@@ -256,6 +334,8 @@ void test_core_gradients_and_causality() {
     }
     EXPECT_NEAR(dot_1_0, dot_6_5, 1e-5f, "RoPE dot product depends only on relative token distance");
 }
+
+
 
 // 5. RMSNORM GRADIENT, L2 CLIPPING & TOP-K SAMPLING TESTS
 void test_rmsnorm_and_sampling() {
@@ -300,9 +380,9 @@ void test_rmsnorm_and_sampling() {
         EXPECT_NEAR(dgamma_ana.at(0, c), num, 1e-3f, "rmsnorm dgamma analytical vs numerical");
     }
 
-// Verify Top-K strictly samples from top-2 indices only
+    // Verify Top-K strictly samples from top-2 indices only
     Tensor logits(1, 5);
-    logits.data = {-10.0f, 3.0f, -8.0f, 2.5f, -9.0f}; // Top-2 indices: 1 and 3
+    logits.data = {-10.0f, 3.0f, -8.0f, 2.5f, -9.0f};
     std::mt19937 rng(7);
     bool only_top2 = true;
     for (int i = 0; i < 50; ++i) {
@@ -327,13 +407,14 @@ void test_rmsnorm_and_sampling() {
             sq_step += d * d;
         }
     };
-    accum_diff(base_net.Wq, clip_net.Wq);
-    accum_diff(base_net.Wk, clip_net.Wk);
-    accum_diff(base_net.Wv, clip_net.Wv);
-    accum_diff(base_net.W1_fp32, clip_net.W1_fp32);
-    accum_diff(base_net.W2_fp32, clip_net.W2_fp32);
+    accum_diff(base_net.attn_q.W_fp32, clip_net.attn_q.W_fp32);
+    accum_diff(base_net.attn_k.W_fp32, clip_net.attn_k.W_fp32);
+    accum_diff(base_net.attn_v.W_fp32, clip_net.attn_v.W_fp32);
+    accum_diff(base_net.ffn_w1.W_fp32, clip_net.ffn_w1.W_fp32);
+    accum_diff(base_net.ffn_w2.W_fp32, clip_net.ffn_w2.W_fp32);
+    accum_diff(base_net.ffn_w1.norm_gamma, clip_net.ffn_w1.norm_gamma);
+    accum_diff(base_net.ffn_w2.norm_gamma, clip_net.ffn_w2.norm_gamma);
     accum_diff(base_net.rms1_gamma, clip_net.rms1_gamma);
-    accum_diff(base_net.rms2_gamma, clip_net.rms2_gamma);
     EXPECT_TRUE(std::sqrt(sq_step) <= 0.5001, "L2 gradient clipping bounds total update norm");
 }
 
@@ -365,6 +446,7 @@ void test_checkpoint() {
 int main() {
     test_tensor_ops();
     test_bitnet_ops();
+    test_bitlinear();
     test_tokenizer();
     test_core_gradients_and_causality();
     test_rmsnorm_and_sampling();

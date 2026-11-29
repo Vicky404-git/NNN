@@ -19,6 +19,7 @@ struct BitLinear {
     int out_features;
     bool use_subln;
     float eps;
+    bool quantize = true;
 
     // Learnable parameters
     Tensor W_fp32;        // [in_features, out_features] master shadow weights
@@ -52,6 +53,10 @@ struct BitLinear {
         int T = X.rows;
         cache_X = X;
         cache_X_norm = use_subln ? rmsnorm(X, norm_gamma, eps) : X;
+
+        if (!quantize) {
+            return matmul(cache_X_norm, W_fp32);
+        }
 
         // 1. Per-token symmetric absmax quantization -> int8 [-127, 127]
         cache_X_q.assign(T * in_features, 0);
@@ -116,6 +121,17 @@ struct BitLinear {
         assert(dY.rows == cache_X.rows && dY.cols == out_features);
         int T = cache_X.rows;
 
+        grads.d_norm_gamma = Tensor(1, in_features, 0.0f);
+
+        if (!quantize) {
+            grads.dW = matmul(transpose(cache_X_norm), dY);
+            Tensor dX_norm = matmul(dY, transpose(W_fp32));
+            if (use_subln) {
+                return rmsnorm_backward(dX_norm, cache_X, norm_gamma, grads.d_norm_gamma, eps);
+            }
+            return dX_norm;
+        }
+
         // Reconstruct quantized X_hat and W_hat for Straight-Through Estimator (STE)
         Tensor X_hat(T, in_features, 0.0f);
         for (int t = 0; t < T; ++t) {
@@ -129,7 +145,6 @@ struct BitLinear {
         grads.dW = matmul(transpose(X_hat), dY);
         Tensor dX_norm = matmul(dY, transpose(W_hat));
 
-        grads.d_norm_gamma = Tensor(1, in_features, 0.0f);
         if (use_subln) {
             return rmsnorm_backward(dX_norm, cache_X, norm_gamma, grads.d_norm_gamma, eps);
         }
