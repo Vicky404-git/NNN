@@ -2,10 +2,10 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
-#include <iostream>
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "bitlinear.hpp"
 #include "bitnet.hpp"
 #include "core.hpp"
 #include "tensor.hpp"
@@ -25,7 +25,7 @@ struct NNNCheckpoint {
 namespace ckpt {
 
 constexpr char MAGIC[8] = {'N', 'N', 'N', '1', '\0', '\0', '\0', '\0'};
-constexpr uint32_t FORMAT_VERSION = 1;
+constexpr uint32_t FORMAT_VERSION = 2;
 
 inline void write_tensor(std::ofstream& out, const Tensor& T) {
     int32_t r = T.rows;
@@ -78,6 +78,19 @@ inline BitTensor read_bittensor(std::ifstream& in) {
     return B;
 }
 
+inline void write_bitlinear(std::ofstream& out, const BitLinear& layer) {
+    write_tensor(out, layer.norm_gamma);
+    BitTensor packed = layer.use_prequantized ? layer.W_bit : BitTensor::from_float(layer.W_fp32);
+    write_bittensor(out, packed);
+}
+
+inline void read_bitlinear(std::ifstream& in, BitLinear& layer) {
+    layer.norm_gamma = read_tensor(in);
+    layer.W_bit = read_bittensor(in);
+    layer.use_prequantized = true;
+    layer.W_fp32 = layer.dequantize_weights();
+}
+
 inline bool save(
     const std::string& path,
     const BPETokenizer& tok,
@@ -112,15 +125,12 @@ inline bool save(
     write_tensor(out, W_head);
     write_tensor(out, b_head);
     write_tensor(out, core.rms1_gamma);
-    write_tensor(out, core.rms2_gamma);
-    write_tensor(out, core.Wq);
-    write_tensor(out, core.Wk);
-    write_tensor(out, core.Wv);
 
-    BitTensor W1_bit = core.use_prequantized_ffn ? core.prequant_W1_bit : BitTensor::from_float(core.W1_fp32);
-    BitTensor W2_bit = core.use_prequantized_ffn ? core.prequant_W2_bit : BitTensor::from_float(core.W2_fp32);
-    write_bittensor(out, W1_bit);
-    write_bittensor(out, W2_bit);
+    write_bitlinear(out, core.attn_q);
+    write_bitlinear(out, core.attn_k);
+    write_bitlinear(out, core.attn_v);
+    write_bitlinear(out, core.ffn_w1);
+    write_bitlinear(out, core.ffn_w2);
 
     return out.good();
 }
@@ -144,7 +154,7 @@ inline NNNCheckpoint load(const std::string& path) {
     in.read(reinterpret_cast<char*>(&hidden_dim), sizeof(hidden_dim));
     in.read(reinterpret_cast<char*>(&n_merges), sizeof(n_merges));
 
-    if (ver != FORMAT_VERSION) {
+    if (ver != 1 && ver != FORMAT_VERSION) {
         throw std::runtime_error("Unsupported .nnn checkpoint version");
     }
 
@@ -166,25 +176,29 @@ inline NNNCheckpoint load(const std::string& path) {
     model.W_head = read_tensor(in);
     model.b_head = read_tensor(in);
     model.core.rms1_gamma = read_tensor(in);
-    model.core.rms2_gamma = read_tensor(in);
-    model.core.Wq = read_tensor(in);
-    model.core.Wk = read_tensor(in);
-    model.core.Wv = read_tensor(in);
 
-    model.core.prequant_W1_bit = read_bittensor(in);
-    model.core.prequant_W2_bit = read_bittensor(in);
-    model.core.use_prequantized_ffn = true;
+    if (ver == 1) {
+        model.core.ffn_w1.norm_gamma = read_tensor(in);
+        model.core.attn_q.W_fp32 = read_tensor(in);
+        model.core.attn_k.W_fp32 = read_tensor(in);
+        model.core.attn_v.W_fp32 = read_tensor(in);
+        model.core.ffn_w1.W_bit = read_bittensor(in);
+        model.core.ffn_w2.W_bit = read_bittensor(in);
+        model.core.ffn_w1.use_prequantized = true;
+        model.core.ffn_w2.use_prequantized = true;
+        model.core.ffn_w1.W_fp32 = model.core.ffn_w1.dequantize_weights();
+        model.core.ffn_w2.W_fp32 = model.core.ffn_w2.dequantize_weights();
+    } else {
+        read_bitlinear(in, model.core.attn_q);
+        read_bitlinear(in, model.core.attn_k);
+        read_bitlinear(in, model.core.attn_v);
+        read_bitlinear(in, model.core.ffn_w1);
+        read_bitlinear(in, model.core.ffn_w2);
+    }
 
-    // Populate FP32 shadow weights in case C++ fine-tuning is resumed later
-    auto dequant = [](const BitTensor& B) {
-        Tensor W(B.rows, B.cols);
-        for (int r = 0; r < B.rows; ++r)
-            for (int c = 0; c < B.cols; ++c)
-                W.at(r, c) = static_cast<float>(B.get_trit(r, c)) * B.scale;
-        return W;
-    };
-    model.core.W1_fp32 = dequant(model.core.prequant_W1_bit);
-    model.core.W2_fp32 = dequant(model.core.prequant_W2_bit);
+    model.core.Wv = model.core.attn_v.W_fp32;
+    model.core.cache_W1_bit = model.core.ffn_w1.W_bit;
+    model.core.cache_W2_bit = model.core.ffn_w2.W_bit;
 
     if (!in.good()) {
         throw std::runtime_error("Corrupted or truncated .nnn checkpoint: " + path);
