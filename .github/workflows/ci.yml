@@ -1,0 +1,19 @@
+name: Neurvana CI
+
+on:
+  push:
+    branches: [ master ]
+  pull_request:
+    branches: [ master ]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile and run unit + gradient tests
+        run: make test
+
+      - name: Verify training and generation binary
+        run: make run
