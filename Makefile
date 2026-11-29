@@ -20,3 +20,10 @@ bench: scratch/bench.cpp include/tensor.hpp
 
 clean:
 	rm -rf build
+
+TEST     := build/test_nnn
+
+test: tests/test_nnn.cpp include/*.hpp
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) tests/test_nnn.cpp -o $(TEST)
+	./$(TEST)
