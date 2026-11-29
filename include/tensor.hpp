@@ -115,3 +115,91 @@ inline Tensor softmax(const Tensor& X) {
     }
     return out;
 }
+
+// 6. RMSNORM FORWARD: Normalizes each row by its root-mean-square and scales by gamma (1 x cols)
+inline Tensor rmsnorm(const Tensor& X, const Tensor& gamma, float eps = 1e-5f) {
+    assert(gamma.rows == 1 && X.cols == gamma.cols && "RMSNorm gamma shape must be (1 x cols)!");
+    Tensor out(X.rows, X.cols);
+    const float inv_d = 1.0f / static_cast<float>(X.cols);
+
+    for (int i = 0; i < X.rows; ++i) {
+        float sq_sum = 0.0f;
+        for (int j = 0; j < X.cols; ++j) {
+            float v = X.at(i, j);
+            sq_sum += v * v;
+        }
+        float inv_rms = 1.0f / std::sqrt(sq_sum * inv_d + eps);
+        for (int j = 0; j < X.cols; ++j) {
+            out.at(i, j) = (X.at(i, j) * inv_rms) * gamma.at(0, j);
+        }
+    }
+    return out;
+}
+
+// 7. RMSNORM BACKWARD: Analytical gradients w.r.t. input X and scale gamma
+inline Tensor rmsnorm_backward(
+    const Tensor& dY, const Tensor& X, const Tensor& gamma, Tensor& dgamma, float eps = 1e-5f) {
+    assert(dY.rows == X.rows && dY.cols == X.cols);
+    assert(gamma.rows == 1 && gamma.cols == X.cols);
+    assert(dgamma.rows == 1 && dgamma.cols == X.cols);
+
+    Tensor dX(X.rows, X.cols);
+    const float inv_d = 1.0f / static_cast<float>(X.cols);
+
+    for (int i = 0; i < X.rows; ++i) {
+        float sq_sum = 0.0f;
+        for (int j = 0; j < X.cols; ++j) {
+            float v = X.at(i, j);
+            sq_sum += v * v;
+        }
+        float inv_rms = 1.0f / std::sqrt(sq_sum * inv_d + eps);
+
+        // Compute mean(dY * gamma * x_hat) across the row
+        float mean_g_xhat = 0.0f;
+        for (int j = 0; j < X.cols; ++j) {
+            float x_hat = X.at(i, j) * inv_rms;
+            dgamma.at(0, j) += dY.at(i, j) * x_hat;
+            mean_g_xhat += (dY.at(i, j) * gamma.at(0, j)) * x_hat;
+        }
+        mean_g_xhat *= inv_d;
+
+        for (int j = 0; j < X.cols; ++j) {
+            float x_hat = X.at(i, j) * inv_rms;
+            float g = dY.at(i, j) * gamma.at(0, j);
+            dX.at(i, j) = inv_rms * (g - x_hat * mean_g_xhat);
+        }
+    }
+    return dX;
+}
+
+// 8. TEMPERATURE + TOP-K SAMPLING: Samples a token ID from the top-k scaled logits of `row`
+inline int sample_top_k(
+    const Tensor& logits, int row, float temperature, int top_k, std::mt19937& rng) {
+    int V = logits.cols;
+    int k = std::max(1, std::min(top_k, V));
+
+    if (k == 1 || temperature <= 1e-5f) {
+        int best = 0;
+        for (int v = 1; v < V; ++v) {
+            if (logits.at(row, v) > logits.at(row, best)) best = v;
+        }
+        return best;
+    }
+
+    std::vector<int> idx(V);
+    for (int v = 0; v < V; ++v) idx[v] = v;
+
+    std::partial_sort(idx.begin(), idx.begin() + k, idx.end(),
+        [&](int a, int b) { return logits.at(row, a) > logits.at(row, b); });
+
+    float inv_temp = 1.0f / temperature;
+    float max_scaled = logits.at(row, idx[0]) * inv_temp;
+    std::vector<double> weights(k);
+    for (int i = 0; i < k; ++i) {
+        weights[i] = std::exp(static_cast<double>(logits.at(row, idx[i]) * inv_temp - max_scaled));
+    }
+
+    std::discrete_distribution<int> dist(weights.begin(), weights.end());
+    return idx[dist(rng)];
+}
+

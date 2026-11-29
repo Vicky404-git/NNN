@@ -7,6 +7,7 @@
 #include "core.hpp"
 #include "tensor.hpp"
 #include "tokenizer.hpp"
+#include "checkpoint.hpp"
 
 static int tests_passed = 0;
 static int tests_failed = 0;
@@ -192,7 +193,7 @@ void test_core_gradients_and_causality() {
     for (size_t i = 0; i < out_ana.data.size(); ++i) {
         dOut.data[i] = out_ana.data[i] - target.data[i];
     }
-    Tensor dX0_ana = net_ana.backward(dOut, 1.0f);
+    Tensor dX0_ana = net_ana.backward(dOut, 1.0f, 0.0f);
 
     const float eps = 1e-3f;
 
@@ -256,11 +257,118 @@ void test_core_gradients_and_causality() {
     EXPECT_NEAR(dot_1_0, dot_6_5, 1e-5f, "RoPE dot product depends only on relative token distance");
 }
 
+// 5. RMSNORM GRADIENT, L2 CLIPPING & TOP-K SAMPLING TESTS
+void test_rmsnorm_and_sampling() {
+    std::cout << "Running test_rmsnorm_and_sampling...\n";
+
+    Tensor X(2, 4);
+    X.data = {0.5f, -1.2f, 2.0f, -0.3f,
+              1.1f,  0.4f, -0.8f, 1.5f};
+    Tensor gamma(1, 4);
+    gamma.data = {1.2f, 0.8f, 1.5f, 0.9f};
+
+    Tensor dY(2, 4);
+    dY.data = {0.3f, -0.5f, 0.7f, 0.2f,
+              -0.4f, 0.6f, -0.1f, 0.8f};
+
+    Tensor dgamma_ana(1, 4, 0.0f);
+    Tensor dX_ana = rmsnorm_backward(dY, X, gamma, dgamma_ana);
+
+    const float eps = 1e-3f;
+    auto loss_fn = [&](const Tensor& Xin, const Tensor& gin) -> float {
+        Tensor Y = rmsnorm(Xin, gin);
+        float s = 0.0f;
+        for (size_t i = 0; i < Y.data.size(); ++i) s += dY.data[i] * Y.data[i];
+        return s;
+    };
+
+    for (int r = 0; r < 2; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            Tensor Xp = X, Xm = X;
+            Xp.at(r, c) += eps;
+            Xm.at(r, c) -= eps;
+            float num = (loss_fn(Xp, gamma) - loss_fn(Xm, gamma)) / (2.0f * eps);
+            EXPECT_NEAR(dX_ana.at(r, c), num, 1e-3f, "rmsnorm dX analytical vs numerical");
+        }
+    }
+
+    for (int c = 0; c < 4; ++c) {
+        Tensor gp = gamma, gm = gamma;
+        gp.at(0, c) += eps;
+        gm.at(0, c) -= eps;
+        float num = (loss_fn(X, gp) - loss_fn(X, gm)) / (2.0f * eps);
+        EXPECT_NEAR(dgamma_ana.at(0, c), num, 1e-3f, "rmsnorm dgamma analytical vs numerical");
+    }
+
+// Verify Top-K strictly samples from top-2 indices only
+    Tensor logits(1, 5);
+    logits.data = {-10.0f, 3.0f, -8.0f, 2.5f, -9.0f}; // Top-2 indices: 1 and 3
+    std::mt19937 rng(7);
+    bool only_top2 = true;
+    for (int i = 0; i < 50; ++i) {
+        int picked = sample_top_k(logits, 0, 0.8f, 2, rng);
+        if (picked != 1 && picked != 3) only_top2 = false;
+    }
+    EXPECT_TRUE(only_top2, "sample_top_k restricts picks strictly to top-K candidates");
+
+    // Verify L2 gradient clipping caps total parameter step norm to <= max_grad_norm
+    NNNCore base_net(4, 8, 12);
+    NNNCore clip_net = base_net;
+    Tensor clip_in(2, 4);
+    clip_in.fill_random(2.0f, 3);
+    clip_net.forward(clip_in);
+    Tensor huge_grad(2, 4, 50.0f);
+    clip_net.backward(huge_grad, 1.0f, 0.5f);
+
+    double sq_step = 0.0;
+    auto accum_diff = [&](const Tensor& a, const Tensor& b) {
+        for (size_t i = 0; i < a.data.size(); ++i) {
+            double d = static_cast<double>(a.data[i]) - static_cast<double>(b.data[i]);
+            sq_step += d * d;
+        }
+    };
+    accum_diff(base_net.Wq, clip_net.Wq);
+    accum_diff(base_net.Wk, clip_net.Wk);
+    accum_diff(base_net.Wv, clip_net.Wv);
+    accum_diff(base_net.W1_fp32, clip_net.W1_fp32);
+    accum_diff(base_net.W2_fp32, clip_net.W2_fp32);
+    accum_diff(base_net.rms1_gamma, clip_net.rms1_gamma);
+    accum_diff(base_net.rms2_gamma, clip_net.rms2_gamma);
+    EXPECT_TRUE(std::sqrt(sq_step) <= 0.5001, "L2 gradient clipping bounds total update norm");
+}
+
+// 6. BINARY .NNN CHECKPOINT ROUND-TRIP TESTS
+void test_checkpoint() {
+    std::cout << "Running test_checkpoint...\n";
+
+    BPETokenizer tok;
+    tok.train("the neural network learns patterns", 8);
+    NNNCore c1(8, 16, 77);
+    Tensor W_tok(static_cast<int>(tok.vocab.size()), 8, 0.2f);
+    Tensor W_head(8, static_cast<int>(tok.vocab.size()), -0.1f);
+    Tensor b_head(1, static_cast<int>(tok.vocab.size()), 0.05f);
+    Tensor X(3, 8);
+    X.fill_random(0.4f, 5);
+    Tensor Y1 = c1.forward(X);
+
+    EXPECT_TRUE(ckpt::save("/tmp/test_neurvana.nnn", tok, W_tok, W_head, b_head, c1),
+                "checkpoint save succeeds");
+    NNNCheckpoint loaded = ckpt::load("/tmp/test_neurvana.nnn");
+    Tensor Y2 = loaded.core.forward(X);
+    float max_diff = 0.0f;
+    for (size_t i = 0; i < Y1.data.size(); ++i) {
+        max_diff = std::max(max_diff, std::abs(Y1.data[i] - Y2.data[i]));
+    }
+    EXPECT_NEAR(max_diff, 0.0f, 1e-5f, "loaded .nnn produces identical forward output");
+}
+
 int main() {
     test_tensor_ops();
     test_bitnet_ops();
     test_tokenizer();
     test_core_gradients_and_causality();
+    test_rmsnorm_and_sampling();
+    test_checkpoint();
 
     std::cout << "\n========================================\n";
     std::cout << "Passed: \033[32m" << tests_passed << "\033[0m | "
