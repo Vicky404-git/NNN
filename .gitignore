@@ -14,3 +14,6 @@ __pycache__/
 
 # Generated visualizer snapshot
 viz/graph_data.js
+
+# Datas 
+data/
