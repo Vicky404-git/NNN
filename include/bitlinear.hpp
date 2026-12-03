@@ -20,6 +20,7 @@ struct BitLinear {
     bool use_subln;
     float eps;
     bool quantize = true;
+    bool quantize_act =true;
 
     // Learnable parameters
     Tensor W_fp32;        // [in_features, out_features] master shadow weights
@@ -56,6 +57,13 @@ struct BitLinear {
 
         if (!quantize) {
             return matmul(cache_X_norm, W_fp32);
+        }
+
+        if (!quantize_act) {
+            if (!use_prequantized) {
+                W_bit = BitTensor::from_float(W_fp32);
+            }
+            return bit_matmul(cache_X_norm, W_bit);
         }
 
         // 1. Per-token symmetric absmax quantization -> int8 [-127, 127]

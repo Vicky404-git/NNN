@@ -36,7 +36,8 @@
     ),
     W_head_top: Array.from({ length: 8 }, (_, r) =>
       Array.from({ length: 4 }, (_, c) => Math.cos(r * 2 + c * 4) * 0.6)
-    )
+    ),
+    traces: []
   };
 
   let graph = window.NNN_GRAPH || FALLBACK_GRAPH;
@@ -55,6 +56,10 @@
   let hoveredNode = null;
   let pinnedNode = null;
 
+  let activeTab = "graph";
+  let plotMode = "grid";
+  let selectedTraceIdx = 0;
+
   const ui = {
     chkPos: document.getElementById("chkPos"),
     chkNeg: document.getElementById("chkNeg"),
@@ -64,11 +69,46 @@
     threshVal: document.getElementById("threshVal"),
     inspector: document.getElementById("inspector"),
     statsBar: document.getElementById("statsBar"),
-    tag: document.getElementById("dataSourceTag")
+    tag: document.getElementById("dataSourceTag"),
+    tabGraphBtn: document.getElementById("tabGraphBtn"),
+    tabPlotsBtn: document.getElementById("tabPlotsBtn"),
+    viewGraph: document.getElementById("viewGraph"),
+    viewPlots: document.getElementById("viewPlots"),
+    traceBadge: document.getElementById("traceCountBadge"),
+    stepList: document.getElementById("stepList"),
+    plotsGrid: document.getElementById("plotsGrid"),
+    gridModeBtn: document.getElementById("gridModeBtn"),
+    focusModeBtn: document.getElementById("focusModeBtn"),
+    cardWidthSlider: document.getElementById("cardWidthSlider"),
+    cardWidthVal: document.getElementById("cardWidthVal"),
+    attnCanvas: document.getElementById("attnCanvas"),
+    attnHoverReadout: document.getElementById("attnHoverReadout")
   };
 
+  function switchTab(tab) {
+    activeTab = tab;
+    const isGraph = tab === "graph";
+    ui.tabGraphBtn.classList.toggle("active", isGraph);
+    ui.tabPlotsBtn.classList.toggle("active", !isGraph);
+    ui.viewGraph.classList.toggle("hidden", !isGraph);
+    ui.viewPlots.classList.toggle("hidden", isGraph);
+    window.location.hash = tab;
+
+    if (isGraph) {
+      buildLayout();
+      draw();
+    } else {
+      drawAttnMatrix();
+    }
+  }
+
+  ui.tabGraphBtn.onclick = () => switchTab("graph");
+  ui.tabPlotsBtn.onclick = () => switchTab("plots");
+  document.getElementById("jumpToPlotsBtn").onclick = () => switchTab("plots");
+  document.getElementById("jumpToGraphBtn").onclick = () => switchTab("graph");
+
   function updateHeaderStats() {
-    ui.tag.textContent = isLive ? "LIVE C++ SNAPSHOT" : "DEMO FALLBACK (RUN make run)";
+    ui.tag.textContent = isLive ? "LIVE C++ SNAPSHOT" : "DEMO FALLBACK";
     ui.tag.style.color = isLive ? "#10b981" : "#f59e0b";
     ui.tag.style.borderColor = isLive ? "rgba(16,185,129,0.4)" : "rgba(245,158,11,0.4)";
 
@@ -88,6 +128,9 @@
     }
     const sparsity = total ? ((100 * zeros) / total).toFixed(1) : "0.0";
     const activeH = graph.nodes.H.filter((v) => Math.abs(v) > 1e-5).length;
+    const traceCount = Array.isArray(graph.traces) ? graph.traces.length : 0;
+
+    ui.traceBadge.textContent = String(traceCount);
 
     ui.statsBar.innerHTML = `
       <div class="pill">d_model: <b>${graph.meta.d_model}</b></div>
@@ -97,6 +140,173 @@
     `;
   }
 
+  // --- TAB 2: TRACE PLOTS & CAUSAL ATTENTION MATRIX ---
+  function heatColor(v) {
+    v = Math.max(0, Math.min(1, v));
+    const stops = [
+      [13, 17, 23],
+      [29, 78, 216],
+      [16, 185, 129],
+      [253, 224, 71]
+    ];
+    const scaled = v * 3;
+    const idx = Math.min(2, Math.floor(scaled));
+    const t = scaled - idx;
+    const r = Math.round(stops[idx][0] + t * (stops[idx + 1][0] - stops[idx][0]));
+    const g = Math.round(stops[idx][1] + t * (stops[idx + 1][1] - stops[idx][1]));
+    const b = Math.round(stops[idx][2] + t * (stops[idx + 1][2] - stops[idx][2]));
+    return `rgb(${r},${g},${b})`;
+  }
+
+  let attnMeta = { cell: 16, padLeft: 72, padTop: 58, T: 0 };
+
+  function drawAttnMatrix() {
+    const mat = graph.attention || [];
+    const T = mat.length;
+    if (T === 0) return;
+
+    const cell = T > 40 ? 12 : T > 24 ? 15 : 20;
+    const padLeft = 74;
+    const padTop = 62;
+    attnMeta = { cell, padLeft, padTop, T };
+
+    const dpr = window.devicePixelRatio || 1;
+    const w = padLeft + T * cell + 20;
+    const h = padTop + T * cell + 20;
+
+    const ac = ui.attnCanvas;
+    ac.width = Math.floor(w * dpr);
+    ac.height = Math.floor(h * dpr);
+    ac.style.width = `${w}px`;
+    ac.style.height = `${h}px`;
+
+    const actx = ac.getContext("2d");
+    actx.save();
+    actx.scale(dpr, dpr);
+    actx.fillStyle = "#0d1117";
+    actx.fillRect(0, 0, w, h);
+
+    actx.font = "10px monospace";
+    for (let j = 0; j < T; j++) {
+      const lbl = String(graph.tokens[j]?.text ?? j).slice(0, 7);
+      const x = padLeft + j * cell + cell / 2;
+      actx.save();
+      actx.translate(x, padTop - 6);
+      actx.rotate(-Math.PI / 4);
+      actx.fillStyle = j === T - 1 ? "#38bdf8" : "#8b949e";
+      actx.textAlign = "left";
+      actx.fillText(lbl, 0, 0);
+      actx.restore();
+    }
+
+    for (let r = 0; r < T; r++) {
+      const y = padTop + r * cell;
+      const rLbl = String(graph.tokens[r]?.text ?? r).slice(0, 8);
+      actx.fillStyle = r === T - 1 ? "#38bdf8" : "#8b949e";
+      actx.textAlign = "right";
+      actx.fillText(rLbl, padLeft - 8, y + cell - 4);
+
+      for (let c = 0; c < T; c++) {
+        const x = padLeft + c * cell;
+        const val = mat[r][c];
+        if (val == null) {
+          actx.fillStyle = "#111622";
+        } else {
+          actx.fillStyle = heatColor(val);
+        }
+        actx.fillRect(x, y, cell - 1, cell - 1);
+      }
+    }
+    actx.restore();
+  }
+
+  ui.attnCanvas.addEventListener("mousemove", (e) => {
+    const rect = ui.attnCanvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    const my = e.clientY - rect.top;
+    const c = Math.floor((mx - attnMeta.padLeft) / attnMeta.cell);
+    const r = Math.floor((my - attnMeta.padTop) / attnMeta.cell);
+
+    if (r >= 0 && r < attnMeta.T && c >= 0 && c < attnMeta.T) {
+      const rTok = graph.tokens[r]?.text ?? r;
+      const cTok = graph.tokens[c]?.text ?? c;
+      const val = graph.attention[r][c];
+      ui.attnHoverReadout.textContent =
+        val == null
+          ? `[${rTok} -> ${cTok}] = masked`
+          : `[${rTok} -> ${cTok}] = ${(val * 100).toFixed(2)}% (${val.toFixed(4)})`;
+    }
+  });
+
+  function renderTracePlots() {
+    const traces = Array.isArray(graph.traces) ? graph.traces : [];
+    selectedTraceIdx = Math.min(selectedTraceIdx, Math.max(0, traces.length - 1));
+
+    if (traces.length === 0) {
+      ui.stepList.innerHTML = `<div class="muted-hint">No external step SVGs recorded (only emitted when context length T &gt; 12).</div>`;
+      ui.plotsGrid.innerHTML = "";
+      return;
+    }
+
+    ui.stepList.innerHTML = traces
+      .map(
+        (t, idx) => `
+        <div class="step-item ${idx === selectedTraceIdx ? "active" : ""}" data-idx="${idx}">
+          <span>${t.title}</span>
+          <span class="muted-hint">#${idx}</span>
+        </div>`
+      )
+      .join("");
+
+    ui.stepList.querySelectorAll(".step-item").forEach((el) => {
+      el.onclick = () => {
+        selectedTraceIdx = Number(el.dataset.idx);
+        renderTracePlots();
+        const card = document.getElementById(`traceCard_${selectedTraceIdx}`);
+        if (card) card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      };
+    });
+
+    const visibleTraces =
+      plotMode === "focus"
+        ? [{ item: traces[selectedTraceIdx], idx: selectedTraceIdx }]
+        : traces.map((item, idx) => ({ item, idx }));
+
+    ui.plotsGrid.innerHTML = visibleTraces
+      .map(
+        ({ item, idx }) => `
+        <div class="plot-card ${idx === selectedTraceIdx ? "highlighted" : ""}" id="traceCard_${idx}">
+          <div class="plot-card-header">
+            <h3>${item.title}</h3>
+            <span class="muted-hint">${item.file}</span>
+          </div>
+          <object type="image/svg+xml" data="${item.file}"></object>
+        </div>`
+      )
+      .join("");
+  }
+
+  ui.gridModeBtn.onclick = () => {
+    plotMode = "grid";
+    ui.gridModeBtn.classList.add("active-toggle");
+    ui.focusModeBtn.classList.remove("active-toggle");
+    renderTracePlots();
+  };
+
+  ui.focusModeBtn.onclick = () => {
+    plotMode = "focus";
+    ui.focusModeBtn.classList.add("active-toggle");
+    ui.gridModeBtn.classList.remove("active-toggle");
+    renderTracePlots();
+  };
+
+  ui.cardWidthSlider.oninput = () => {
+    const px = `${ui.cardWidthSlider.value}px`;
+    ui.cardWidthVal.textContent = px;
+    ui.plotsGrid.style.gridTemplateColumns = `repeat(auto-fit, minmax(${px}, 1fr))`;
+  };
+
+  // --- TAB 1: CIRCUIT TOPOLOGY GRAPH ---
   function buildLayout() {
     layoutNodes = [];
     layoutEdges = [];
@@ -105,7 +315,6 @@
     const W = canvas.clientWidth || 1100;
     const H = canvas.clientHeight || 720;
 
-    // Top sequence strip coordinates
     const tokCount = graph.tokens.length;
     const boxW = Math.min(82, Math.floor((W - 140) / Math.max(tokCount, 1)) - 8);
     const stripWidth = Math.min(W - 140, tokCount * (boxW + 10));
@@ -127,7 +336,6 @@
       });
     }
 
-    // 5 vertical neural columns
     const layers = [
       { key: "X0",  title: "1. Input Embed (X0)",  vals: graph.nodes.X0 },
       { key: "X1",  title: "2. Post-Attn (X1)",    vals: graph.nodes.X1 },
@@ -176,7 +384,6 @@
       }
     });
 
-    // Edges 1: X0 -> X1 (Attention Wv + Identity Residual)
     const D = graph.meta.d_model;
     for (let r = 0; r < D; r++) {
       for (let c = 0; c < D; c++) {
@@ -192,7 +399,6 @@
       }
     }
 
-    // Edges 2: X1 -> H (BitNet Ternary W1 {-1, 0, +1})
     const Hdim = graph.meta.hidden_dim;
     for (let r = 0; r < D; r++) {
       for (let c = 0; c < Hdim; c++) {
@@ -208,7 +414,6 @@
       }
     }
 
-    // Edges 3: H -> X2 (BitNet Ternary W2 {-1, 0, +1})
     for (let r = 0; r < Hdim; r++) {
       for (let c = 0; c < D; c++) {
         const trit = graph.W2_trits[r][c];
@@ -223,7 +428,6 @@
       }
     }
 
-    // Edges 4: X2 -> OUT (Readout Head)
     const outCount = layerMap.OUT.length;
     for (let d = 0; d < D; d++) {
       for (let k = 0; k < outCount; k++) {
@@ -241,8 +445,11 @@
   }
 
   function draw() {
+    if (activeTab !== "graph") return;
     const dpr = window.devicePixelRatio || 1;
     const rect = canvas.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return;
+
     if (
       canvas.width !== Math.floor(rect.width * dpr) ||
       canvas.height !== Math.floor(rect.height * dpr)
@@ -268,7 +475,6 @@
       const showDense = ui.chkDense.checked;
       const cutoff = parseFloat(ui.thresh.value);
 
-      // 1. Top Causal Attention Strip & Arcs
       if (tokenBoxes.length > 0) {
         const focusIdx = tokenBoxes.length - 1;
         const focusBox = tokenBoxes[focusIdx];
@@ -307,7 +513,6 @@
         }
       }
 
-      // 2. Column Headers
       const seenHeaders = new Set();
       for (const n of layoutNodes) {
         if (!seenHeaders.has(n.layer)) {
@@ -319,7 +524,6 @@
         }
       }
 
-      // 3. Synaptic Branches (Bezier Curves)
       for (const e of layoutEdges) {
         const isConnectedToActive =
           activeNode && (e.from === activeNode || e.to === activeNode);
@@ -373,7 +577,6 @@
         ctx.stroke();
       }
 
-      // 4. Neuron Nodes
       for (const n of layoutNodes) {
         const isSelected = activeNode === n;
         const isDead = Math.abs(n.value) < 1e-5;
@@ -576,6 +779,8 @@
         updateHeaderStats();
         buildLayout();
         draw();
+        drawAttnMatrix();
+        renderTracePlots();
       } catch (err) {
         alert("Could not parse graph file: " + err.message);
       }
@@ -590,5 +795,11 @@
 
   updateHeaderStats();
   buildLayout();
-  draw();
+  renderTracePlots();
+
+  if (window.location.hash === "#plots") {
+    switchTab("plots");
+  } else {
+    draw();
+  }
 })();

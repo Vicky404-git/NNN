@@ -17,3 +17,7 @@ viz/graph_data.js
 
 # Datas 
 data/
+
+graphify-out/
+trace_out/
+viz/traces/

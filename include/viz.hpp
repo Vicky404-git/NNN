@@ -10,6 +10,7 @@
 #include <vector>
 #include "bitnet.hpp"
 #include "core.hpp"
+#include "nv_viz.hpp"
 #include "tensor.hpp"
 #include "tokenizer.hpp"
 
@@ -178,21 +179,23 @@ inline std::string json_escape(const std::string& s) {
     return oss.str();
 }
 
-// 4. EXPORT FULL NODE & BRANCH TOPOLOGY FOR GUI VISUALIZER (viz/index.html)
+// 4. EXPORT FULL NODE, BRANCH & TRACE TOPOLOGY FOR GUI VISUALIZER (viz/index.html)
 inline void export_web_graph(
     const NNNCore& core,
     const Tensor& probs,
     const BPETokenizer& tok,
     const std::vector<uint32_t>& token_ids,
     const std::string& filepath = "viz/graph_data.js",
-    const Tensor* W_head = nullptr) {
+    const Tensor* W_head = nullptr,
+    const nv_viz::TraceReport* report = nullptr) {
 
     if (core.cache_X0.rows == 0 || token_ids.empty()) return;
 
     std::filesystem::path out_path(filepath);
+    std::filesystem::path viz_dir = out_path.has_parent_path() ? out_path.parent_path() : std::filesystem::path(".");
     if (out_path.has_parent_path()) {
         std::error_code ec;
-        std::filesystem::create_directories(out_path.parent_path(), ec);
+        std::filesystem::create_directories(viz_dir, ec);
     }
 
     std::ofstream out(filepath);
@@ -289,7 +292,7 @@ inline void export_web_graph(
     }
     out << "  ],\n";
 
-    // Attention Value projection weights Wv (D x D) for X0 -> X1 branch inspection
+    // Attention Value projection weights Wv (D x D)
     out << "  \"Wv\": [\n";
     for (int r = 0; r < D; ++r) {
         out << "    [";
@@ -300,7 +303,7 @@ inline void export_web_graph(
     }
     out << "  ],\n";
 
-    // BitNet W1 ternary trits {-1, 0, +1} (D x H) for X1 -> H branches
+    // BitNet W1 ternary trits {-1, 0, +1} (D x H)
     out << "  \"W1_trits\": [\n";
     for (int r = 0; r < D; ++r) {
         out << "    [";
@@ -311,7 +314,7 @@ inline void export_web_graph(
     }
     out << "  ],\n";
 
-    // BitNet W2 ternary trits {-1, 0, +1} (H x D) for H -> X2 branches
+    // BitNet W2 ternary trits {-1, 0, +1} (H x D)
     out << "  \"W2_trits\": [\n";
     for (int r = 0; r < H; ++r) {
         out << "    [";
@@ -322,7 +325,7 @@ inline void export_web_graph(
     }
     out << "  ],\n";
 
-    // Optional readout head weights (D x top_k) for X2 -> Output tokens
+    // Readout head weights (D x top_k)
     out << "  \"W_head_top\": [\n";
     for (int d = 0; d < D; ++d) {
         out << "    [";
@@ -332,10 +335,26 @@ inline void export_web_graph(
         }
         out << "]" << (d + 1 < D ? "," : "") << "\n";
     }
+    out << "  ],\n";
+
+    // Connected Trace SVG entries from nv_viz::TraceReport
+    out << "  \"traces\": [\n";
+    if (report != nullptr) {
+        const auto& entries = report->entries();
+        std::error_code ec;
+        std::filesystem::path rel_dir = std::filesystem::relative(report->out_dir(), viz_dir, ec);
+        std::string prefix = (!ec && !rel_dir.empty() && rel_dir != ".") ? (rel_dir.generic_string() + "/") : "";
+
+        for (size_t i = 0; i < entries.size(); ++i) {
+            out << "    {\"title\": \"" << json_escape(entries[i].title) << "\""
+                << ", \"file\": \"" << json_escape(prefix + entries[i].filename) << "\"}"
+                << (i + 1 < entries.size() ? "," : "") << "\n";
+        }
+    }
     out << "  ]\n";
     out << "};\n";
 
-    std::cout << CYAN << "[viz] Exported interactive node graph -> " << filepath << RESET << "\n";
+    std::cout << CYAN << "[viz] Exported interactive node graph & traces -> " << filepath << RESET << "\n";
 }
 
 } // namespace viz

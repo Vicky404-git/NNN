@@ -1,144 +1,146 @@
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <iomanip>
 #include <iostream>
+#include <random>
 #include <string>
 #include <vector>
-#include "bitnet.hpp"
+
 #include "checkpoint.hpp"
 #include "core.hpp"
+#include "nv_viz.hpp"
 #include "tensor.hpp"
 #include "tokenizer.hpp"
 #include "viz.hpp"
 
+namespace {
+
+// Converts literal "\n", "\t", "\r" passed via CLI --prompt into actual bytes
+std::string unescape_cli_prompt(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '\\' && i + 1 < raw.size()) {
+            char next = raw[i + 1];
+            if (next == 'n')      { out.push_back('\n'); ++i; continue; }
+            if (next == 't')      { out.push_back('\t'); ++i; continue; }
+            if (next == 'r')      { out.push_back('\r'); ++i; continue; }
+            if (next == '\\')     { out.push_back('\\'); ++i; continue; }
+        }
+        out.push_back(raw[i]);
+    }
+    return out;
+}
+
+} // namespace
+
 int main(int argc, char** argv) {
-    std::string load_path;
-    std::string save_path;
-    std::string prompt = "the network";
-    int steps = 8;
-    float temperature = 0.75f;
-    int top_k = 4;
+    std::string ckpt_path = "build/poem.nnn";
+    std::string prompt =
+        "Thy soul know'st not the depth of my yearning \n\n "
+        "hold those silky hands of thine \n\n s";
+    float temperature  = 0.0f;
+    int max_new_tokens = 14;
+    int top_k          = 4;
+    int ctx_len        = 64;
+    bool open_browser  = true;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
-        if (arg == "--load" && i + 1 < argc) load_path = argv[++i];
-        else if (arg == "--save" && i + 1 < argc) save_path = argv[++i];
-        else if (arg == "--prompt" && i + 1 < argc) prompt = argv[++i];
-        else if (arg == "--steps" && i + 1 < argc) steps = std::stoi(argv[++i]);
-        else if (arg == "--temp" && i + 1 < argc) temperature = std::stof(argv[++i]);
-        else if (arg == "--top-k" && i + 1 < argc) top_k = std::stoi(argv[++i]);
-    }
-
-    NNNCheckpoint model(16, 32);
-
-    if (!load_path.empty()) {
-        model = ckpt::load(load_path);
-        std::cout << "[ckpt] Loaded " << load_path
-                  << " (vocab=" << model.tok.vocab.size()
-                  << ", d_model=" << model.core.d_model
-                  << ", hidden=" << model.core.hidden_dim << ")\n";
-    } else {
-        std::string corpus =
-            "the neural network learns the patterns in the data. "
-            "the network predicts the next token in the sequence.";
-        model.tok.train(corpus, 25);
-
-        std::vector<uint32_t> full_ids = model.tok.encode(corpus);
-        int vocab_size = static_cast<int>(model.tok.vocab.size());
-        int d_model = model.core.d_model;
-
-        model.W_tok = Tensor(vocab_size, d_model);
-        model.W_head = Tensor(d_model, vocab_size);
-        model.b_head = Tensor(1, vocab_size, 0.0f);
-        model.W_tok.fill_random(0.2f, 10);
-        model.W_head.fill_random(0.2f, 30);
-
-        int T = static_cast<int>(full_ids.size()) - 1;
-        std::vector<uint32_t> inputs(full_ids.begin(), full_ids.end() - 1);
-        std::vector<uint32_t> targets(full_ids.begin() + 1, full_ids.end());
-
-        std::cout << "Training Neurvana Core with RoPE (" << T << " tokens, d_model=" << d_model << ")...\n";
-        float lr = 0.15f;
-        for (int epoch = 1; epoch <= 300; ++epoch) {
-            Tensor X0(T, d_model);
-            for (int t = 0; t < T; ++t)
-                for (int d = 0; d < d_model; ++d)
-                    X0.at(t, d) = model.W_tok.at(inputs[t], d);
-
-            Tensor H_core = model.core.forward(X0);
-            Tensor logits = add_bias(matmul(H_core, model.W_head), model.b_head);
-            Tensor probs = softmax(logits);
-
-            float loss = 0.0f;
-            Tensor dLogits(T, vocab_size, 0.0f);
-            for (int t = 0; t < T; ++t) {
-                uint32_t target = targets[t];
-                loss -= std::log(std::max(probs.at(t, target), 1e-9f));
-                for (int v = 0; v < vocab_size; ++v) {
-                    float grad = probs.at(t, v) - (v == static_cast<int>(target) ? 1.0f : 0.0f);
-                    dLogits.at(t, v) = grad / static_cast<float>(T);
-                }
-            }
-            loss /= static_cast<float>(T);
-
-            if (epoch == 1 || epoch % 50 == 0) {
-                std::cout << "  Epoch " << epoch << " | Cross-Entropy Loss: " << loss << "\n";
-            }
-
-            Tensor dH_core = matmul(dLogits, transpose(model.W_head));
-            Tensor dW_head = matmul(transpose(H_core), dLogits);
-            for (size_t i = 0; i < model.W_head.data.size(); ++i)
-                model.W_head.data[i] -= lr * dW_head.data[i];
-            for (int t = 0; t < T; ++t)
-                for (int v = 0; v < vocab_size; ++v)
-                    model.b_head.at(0, v) -= lr * dLogits.at(t, v);
-
-            Tensor dX0 = model.core.backward(dH_core, lr);
-            for (int t = 0; t < T; ++t)
-                for (int d = 0; d < d_model; ++d)
-                    model.W_tok.at(inputs[t], d) -= lr * dX0.at(t, d);
-        }
-
-        if (!save_path.empty()) {
-            if (ckpt::save(save_path, model.tok, model.W_tok, model.W_head, model.b_head, model.core)) {
-                std::cout << "[ckpt] Saved binary checkpoint -> " << save_path << "\n";
-            }
+        if (arg == "--load" && i + 1 < argc) {
+            ckpt_path = argv[++i];
+        } else if (arg == "--prompt" && i + 1 < argc) {
+            prompt = unescape_cli_prompt(argv[++i]);
+        } else if (arg == "--temp" && i + 1 < argc) {
+            temperature = std::stof(argv[++i]);
+        } else if (arg == "--steps" && i + 1 < argc) {
+            max_new_tokens = std::stoi(argv[++i]);
+        } else if (arg == "--top-k" && i + 1 < argc) {
+            top_k = std::stoi(argv[++i]);
+        } else if (arg == "--ctx" && i + 1 < argc) {
+            ctx_len = std::stoi(argv[++i]);
+        } else if (arg == "--no-browser") {
+            open_browser = false;
+        } else if (!arg.empty() && arg[0] != '-') {
+            ckpt_path = arg;
         }
     }
 
-    // Autoregressive Generation
-    std::vector<uint32_t> gen_ids = model.tok.encode(prompt);
-    Tensor last_probs;
-    std::vector<uint32_t> last_gen_ids;
+    // 1. Load .nnn checkpoint
+    NNNCheckpoint model = ckpt::load(ckpt_path);
     std::mt19937 rng(42);
-    int d_model = model.core.d_model;
+    std::vector<uint32_t> tokens = model.tok.encode(prompt);
 
-    std::cout << "\nPrompt: \"" << prompt << "\" (T=" << temperature << ", top_k=" << top_k << ")\nGenerating next tokens: ";
-    for (int step = 0; step < steps; ++step) {
-        int cur_len = static_cast<int>(gen_ids.size());
-        Tensor X0(cur_len, d_model);
-        for (int t = 0; t < cur_len; ++t)
-            for (int d = 0; d < d_model; ++d)
-                X0.at(t, d) = model.W_tok.at(gen_ids[t], d);
+    // 2. Initialize TraceReport (deletes previous trace_out/ directory automatically)
+    nv_viz::TraceReport report("trace_out");
 
-        Tensor H_core = model.core.forward(X0);
-        Tensor logits = add_bias(matmul(H_core, model.W_head), model.b_head);
-        Tensor probs = softmax(logits);
+    std::cout << "[ckpt] Loaded " << ckpt_path
+              << " (vocab=" << model.tok.vocab.size()
+              << ", d_model=" << model.core.d_model
+              << ", hidden=" << model.core.hidden_dim << ")\n"
+              << "Prompt tokens: " << tokens.size()
+              << " | T=" << temperature
+              << " | top_k=" << top_k
+              << " | steps=" << max_new_tokens << "\n"
+              << "------------------------------------------------------------------\n";
 
-        int last = cur_len - 1;
-        int next_id = sample_top_k(logits, last, temperature, top_k, rng);
+    // 3. Autoregressive generation loop
+    for (int step = 0; step < max_new_tokens; ++step) {
+        int start = std::max(0, static_cast<int>(tokens.size()) - ctx_len);
+        std::vector<uint32_t> window_ids(tokens.begin() + start, tokens.end());
+        int T = static_cast<int>(window_ids.size());
 
-        viz::draw_node_layers(model.core, probs, model.tok, gen_ids);
-        viz::draw_attention_map(model.core.cache_A, model.tok, gen_ids);
+        Tensor X0(T, model.core.d_model);
+        std::vector<std::string> window_tokens;
+        window_tokens.reserve(T);
 
-        last_probs = probs;
-        last_gen_ids = gen_ids;
+        for (int t = 0; t < T; ++t) {
+            uint32_t tid = window_ids[t];
+            window_tokens.push_back(model.tok.token_str(tid));
+            for (int d = 0; d < model.core.d_model; ++d) {
+                X0.at(t, d) = model.W_tok.at(tid, d);
+            }
+        }
 
-        gen_ids.push_back(static_cast<uint32_t>(next_id));
-        std::cout << "[" << model.tok.token_str(next_id) << " "
-                  << static_cast<int>(probs.at(last, next_id) * 100.0f) << "%] ";
+        // Option A: forward() writes T x T causal attention SVG into trace_out/
+        Tensor X2 = model.core.forward(X0, window_tokens, step, &report);
+
+        Tensor logits = add_bias(matmul(X2, model.W_head), model.b_head);
+        Tensor probs  = softmax(logits);
+        int last      = T - 1;
+
+        uint32_t next_id = static_cast<uint32_t>(
+            sample_top_k(logits, last, temperature, top_k, rng)
+        );
+        float top_prob = probs.at(last, next_id);
+
+        int active_h = 0;
+        for (int h = 0; h < model.core.hidden_dim; ++h) {
+            if (model.core.cache_H.at(last, h) > 1e-5f) active_h++;
+        }
+
+        // Compact 1-line terminal telemetry per step
+        std::cout << "step " << std::setw(2) << step
+                  << " | id=" << std::setw(3) << next_id
+                  << " | tok=\"" << std::left << std::setw(10) << model.tok.token_str(next_id) << "\""
+                  << std::right << " (" << std::fixed << std::setprecision(1) << std::setw(5) << (top_prob * 100.0f) << "%)"
+                  << " | H active=" << std::setw(2) << active_h << "/" << model.core.hidden_dim << "\n";
+
+        tokens.push_back(next_id);
+
+        // Final step: print compact layer bars + update interactive web graph & trace manifest
+        if (step == max_new_tokens - 1) {
+            viz::draw_node_layers(model.core, probs, model.tok, window_ids);
+            viz::export_web_graph(model.core, probs, model.tok, window_ids, "viz/graph_data.js", &model.W_head, &report);
+        }
     }
 
-    viz::draw_bitnet_circuit("W1_bit", model.core.cache_W1_bit);
-    viz::export_web_graph(model.core, last_probs, model.tok, last_gen_ids, "viz/graph_data.js", &model.W_head);
-    std::cout << "\n\nFull Generated Text:\n> " << model.tok.decode(gen_ids) << "\n";
+    std::cout << "------------------------------------------------------------------\n"
+              << "Full Generated Text:\n> " << model.tok.decode(tokens) << "\n";
+
+    // 4. Write trace_out/index.html and open in browser
+    report.show(open_browser);
     return 0;
 }

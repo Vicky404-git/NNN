@@ -182,12 +182,22 @@ inline NNNCheckpoint load(const std::string& path) {
         model.core.attn_q.W_fp32 = read_tensor(in);
         model.core.attn_k.W_fp32 = read_tensor(in);
         model.core.attn_v.W_fp32 = read_tensor(in);
+
+        // train_export.py trains Wq/Wk/Wv in FP32 and omits SubLN before W2
+        model.core.attn_q.quantize = false;
+        model.core.attn_k.quantize = false;
+        model.core.attn_v.quantize = false;
+        model.core.ffn_w2.use_subln = false;
+        model.core.ffn_w1.quantize_act = false;
+        model.core.ffn_w2.quantize_act = false;
+
         model.core.ffn_w1.W_bit = read_bittensor(in);
         model.core.ffn_w2.W_bit = read_bittensor(in);
         model.core.ffn_w1.use_prequantized = true;
         model.core.ffn_w2.use_prequantized = true;
         model.core.ffn_w1.W_fp32 = model.core.ffn_w1.dequantize_weights();
         model.core.ffn_w2.W_fp32 = model.core.ffn_w2.dequantize_weights();
+        
     } else {
         read_bitlinear(in, model.core.attn_q);
         read_bitlinear(in, model.core.attn_k);

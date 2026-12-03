@@ -2,9 +2,11 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <string>      
 #include <vector>
 #include "bitlinear.hpp"
 #include "bitnet.hpp"
+#include "nv_viz.hpp"  
 #include "tensor.hpp"
 
 // Universal NNN Core Backbone: Pre-RMSNorm + RoPE BitLinear Attention + SubLN BitLinear FFN
@@ -78,7 +80,11 @@ struct NNNCore {
         return out;
     }
 
-    Tensor forward(const Tensor& X0) {
+    Tensor forward(
+        const Tensor& X0,
+        const std::vector<std::string>& window_tokens = {},
+        int step = 0,
+        nv_viz::TraceReport* report = nullptr) {
         int T = X0.rows;
         cache_X0 = X0;
 
@@ -104,6 +110,24 @@ struct NNNCore {
         }
 
         cache_A = softmax(S);
+
+        // Option A: export large T x T attention heatmaps to SVG instead of terminal ASCII
+        if (report != nullptr && T > 12) {
+            std::vector<std::vector<float>> attn_mat(T, std::vector<float>(T, 0.0f));
+            for (int i = 0; i < T; ++i) {
+                for (int j = 0; j <= i; ++j) {
+                    attn_mat[i][j] = cache_A.at(i, j);
+                }
+            }
+            report->save_heatmap(
+                "attn_step_" + std::to_string(step),
+                "Causal Attention (Step " + std::to_string(step) + ")",
+                attn_mat,
+                window_tokens,
+                window_tokens
+            );
+        }
+
         Tensor C = matmul(cache_A, cache_V);
         cache_X1 = add_tensors(X0, C);
 
@@ -112,7 +136,6 @@ struct NNNCore {
         cache_H = relu(cache_H_pre);
         Tensor F = ffn_w2.forward(cache_H);
 
-        // Sync visualizer inspection fields
         cache_W1_bit = ffn_w1.W_bit;
         cache_W2_bit = ffn_w2.W_bit;
         Wv = attn_v.W_fp32;
