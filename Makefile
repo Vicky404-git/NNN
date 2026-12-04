@@ -2,28 +2,34 @@ CXX      := g++
 CXXFLAGS := -O3 -march=native -std=c++17 -Wall -Wextra -Iinclude
 
 TARGET   := build/neurvana
+TEST     := build/test_nnn
 BENCH    := build/bench
 
-all: $(TARGET)
+all: $(TARGET) $(TEST)
 
 $(TARGET): src/main.cpp include/*.hpp
 	@mkdir -p build
-	$(CXX) $(CXXFLAGS) src/main.cpp -o$(TARGET)
+	$(CXX) $(CXXFLAGS) src/main.cpp -o $(TARGET)
+
+$(TEST): tests/test_nnn.cpp include/*.hpp
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) tests/test_nnn.cpp -o $(TEST)
 
 run: $(TARGET)
 	./$(TARGET)
 
-bench: scratch/bench.cpp include/tensor.hpp
+bench: scratch/bench.cpp include/tensor.hpp include/bitnet.hpp
 	@mkdir -p build
-	$(CXX) $(CXXFLAGS) scratch/bench.cpp -o$(BENCH)
+	$(CXX) $(CXXFLAGS) scratch/bench.cpp -o $(BENCH)
 	./$(BENCH)
 
-clean:
-	rm -rf build
+parity: $(TARGET)
+	uv run --with torch --with numpy tests/test_python_export.py
 
-TEST     := build/test_nnn
-
-test: tests/test_nnn.cpp include/*.hpp
-	@mkdir -p build
-	$(CXX) $(CXXFLAGS) tests/test_nnn.cpp -o $(TEST)
+test: $(TEST) parity
 	./$(TEST)
+
+clean:
+	rm -f $(TARGET) $(TEST) $(BENCH)
+
+.PHONY: all run bench parity test clean

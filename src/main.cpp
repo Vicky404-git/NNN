@@ -2,9 +2,12 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <random>
+#include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -17,21 +20,32 @@
 
 namespace {
 
-// Converts literal "\n", "\t", "\r" passed via CLI --prompt into actual bytes
 std::string unescape_cli_prompt(const std::string& raw) {
     std::string out;
     out.reserve(raw.size());
     for (size_t i = 0; i < raw.size(); ++i) {
         if (raw[i] == '\\' && i + 1 < raw.size()) {
             char next = raw[i + 1];
-            if (next == 'n')      { out.push_back('\n'); ++i; continue; }
-            if (next == 't')      { out.push_back('\t'); ++i; continue; }
-            if (next == 'r')      { out.push_back('\r'); ++i; continue; }
-            if (next == '\\')     { out.push_back('\\'); ++i; continue; }
+            if (next == 'n')  { out.push_back('\n'); ++i; continue; }
+            if (next == 't')  { out.push_back('\t'); ++i; continue; }
+            if (next == 'r')  { out.push_back('\r'); ++i; continue; }
+            if (next == '\\') { out.push_back('\\'); ++i; continue; }
         }
         out.push_back(raw[i]);
     }
     return out;
+}
+
+std::vector<uint32_t> parse_token_ids(const std::string& csv) {
+    std::vector<uint32_t> ids;
+    std::stringstream ss(csv);
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+        if (!item.empty()) {
+            ids.push_back(static_cast<uint32_t>(std::stoul(item)));
+        }
+    }
+    return ids;
 }
 
 } // namespace
@@ -41,6 +55,8 @@ int main(int argc, char** argv) {
     std::string prompt =
         "Thy soul know'st not the depth of my yearning \n\n "
         "hold those silky hands of thine \n\n s";
+    std::string token_ids_csv;
+    std::string dump_logits_path;
     float temperature  = 0.0f;
     int max_new_tokens = 14;
     int top_k          = 4;
@@ -53,6 +69,11 @@ int main(int argc, char** argv) {
             ckpt_path = argv[++i];
         } else if (arg == "--prompt" && i + 1 < argc) {
             prompt = unescape_cli_prompt(argv[++i]);
+        } else if (arg == "--token-ids" && i + 1 < argc) {
+            token_ids_csv = argv[++i];
+        } else if (arg == "--dump-logits" && i + 1 < argc) {
+            dump_logits_path = argv[++i];
+            open_browser = false;
         } else if (arg == "--temp" && i + 1 < argc) {
             temperature = std::stof(argv[++i]);
         } else if (arg == "--steps" && i + 1 < argc) {
@@ -70,11 +91,42 @@ int main(int argc, char** argv) {
 
     // 1. Load .nnn checkpoint
     NNNCheckpoint model = ckpt::load(ckpt_path);
-    std::mt19937 rng(42);
-    std::vector<uint32_t> tokens = model.tok.encode(prompt);
+    std::vector<uint32_t> tokens = token_ids_csv.empty()
+        ? model.tok.encode(prompt)
+        : parse_token_ids(token_ids_csv);
 
-    // 2. Initialize TraceReport (deletes previous trace_out/ directory automatically)
-    nv_viz::TraceReport report("trace_out");
+    if (tokens.empty()) {
+        throw std::runtime_error("Input token sequence is empty.");
+    }
+    for (uint32_t tid : tokens) {
+        if (tid >= model.tok.vocab.size()) {
+            throw std::runtime_error("Token ID out of vocabulary range: " + std::to_string(tid));
+        }
+    }
+
+    // Parity / single-pass logits dump mode for cross-language tests
+    if (!dump_logits_path.empty()) {
+        int T = static_cast<int>(tokens.size());
+        Tensor X0(T, model.core.d_model);
+        for (int t = 0; t < T; ++t) {
+            for (int d = 0; d < model.core.d_model; ++d) {
+                X0.at(t, d) = model.W_tok.at(tokens[t], d);
+            }
+        }
+        Tensor X2 = model.core.forward(X0);
+        Tensor logits = add_bias(matmul(X2, model.W_head), model.b_head);
+
+        std::ofstream out(dump_logits_path, std::ios::binary);
+        if (!out.is_open()) {
+            throw std::runtime_error("Failed to open logits output file: " + dump_logits_path);
+        }
+        out.write(reinterpret_cast<const char*>(logits.data.data()),
+                  logits.data.size() * sizeof(float));
+        return out.good() ? 0 : 1;
+    }
+
+    std::mt19937 rng(42);
+    nv_viz::TraceReport report("viz/traces");
 
     std::cout << "[ckpt] Loaded " << ckpt_path
               << " (vocab=" << model.tok.vocab.size()
@@ -104,7 +156,6 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Option A: forward() writes T x T causal attention SVG into trace_out/
         Tensor X2 = model.core.forward(X0, window_tokens, step, &report);
 
         Tensor logits = add_bias(matmul(X2, model.W_head), model.b_head);
@@ -121,7 +172,6 @@ int main(int argc, char** argv) {
             if (model.core.cache_H.at(last, h) > 1e-5f) active_h++;
         }
 
-        // Compact 1-line terminal telemetry per step
         std::cout << "step " << std::setw(2) << step
                   << " | id=" << std::setw(3) << next_id
                   << " | tok=\"" << std::left << std::setw(10) << model.tok.token_str(next_id) << "\""
@@ -130,7 +180,6 @@ int main(int argc, char** argv) {
 
         tokens.push_back(next_id);
 
-        // Final step: print compact layer bars + update interactive web graph & trace manifest
         if (step == max_new_tokens - 1) {
             viz::draw_node_layers(model.core, probs, model.tok, window_ids);
             viz::export_web_graph(model.core, probs, model.tok, window_ids, "viz/graph_data.js", &model.W_head, &report);
@@ -140,7 +189,6 @@ int main(int argc, char** argv) {
     std::cout << "------------------------------------------------------------------\n"
               << "Full Generated Text:\n> " << model.tok.decode(tokens) << "\n";
 
-    // 4. Write trace_out/index.html and open in browser
     report.show(open_browser);
     return 0;
 }

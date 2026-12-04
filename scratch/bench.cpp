@@ -1,71 +1,153 @@
+#include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <random>
+#include <string>
 #include <vector>
+
+#include "bitnet.hpp"
 #include "tensor.hpp"
 
-using Vec2D = std::vector<std::vector<float>>;
+using VV = std::vector<std::vector<float>>;
 
-// Your original arr_mul.cpp algorithm (vector<vector<T>> + i-j-k loop order)
-Vec2D multiply_old_2d(const Vec2D& A, const Vec2D& B) {
-    int rowsA = static_cast<int>(A.size());
-    int colsA = static_cast<int>(A[0].size());
-    int colsB = static_cast<int>(B[0].size());
+static VV vv_matmul_ijk(const VV& A, const VV& B) {
+    int M = static_cast<int>(A.size());
+    int K = static_cast<int>(B.size());
+    int N = static_cast<int>(B[0].size());
+    VV C(M, std::vector<float>(N, 0.0f));
+    for (int i = 0; i < M; ++i) {
+        for (int j = 0; j < N; ++j) {
+            float sum = 0.0f;
+            for (int k = 0; k < K; ++k) {
+                sum += A[i][k] * B[k][j];
+            }
+            C[i][j] = sum;
+        }
+    }
+    return C;
+}
 
-    Vec2D result(rowsA, std::vector<float>(colsB, 0.0f));
-
-    for (int i = 0; i < rowsA; ++i) {
-        for (int j = 0; j < colsB; ++j) {
-            for (int k = 0; k < colsA; ++k) {
-                result[i][j] += A[i][k] * B[k][j];
+static VV vv_matmul_ikj(const VV& A, const VV& B) {
+    int M = static_cast<int>(A.size());
+    int K = static_cast<int>(B.size());
+    int N = static_cast<int>(B[0].size());
+    VV C(M, std::vector<float>(N, 0.0f));
+    for (int i = 0; i < M; ++i) {
+        for (int k = 0; k < K; ++k) {
+            float a_ik = A[i][k];
+            for (int j = 0; j < N; ++j) {
+                C[i][j] += a_ik * B[k][j];
             }
         }
     }
-    return result;
+    return C;
+}
+
+template <typename Fn>
+static double median_ms(Fn&& fn, int warmup = 5, int iters = 25) {
+    for (int w = 0; w < warmup; ++w) {
+        auto sink = fn();
+        asm volatile("" : : "g"(sink) : "memory");
+    }
+    std::vector<double> times;
+    times.reserve(iters);
+    for (int it = 0; it < iters; ++it) {
+        auto t0 = std::chrono::steady_clock::now();
+        auto sink = fn();
+        asm volatile("" : : "g"(sink) : "memory");
+        auto t1 = std::chrono::steady_clock::now();
+        double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        times.push_back(ms);
+    }
+    std::sort(times.begin(), times.end());
+    return times[times.size() / 2];
+}
+
+static std::string read_peak_rss() {
+    std::ifstream f("/proc/self/status");
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.rfind("VmHWM:", 0) == 0) return line.substr(6);
+    }
+    return "N/A";
 }
 
 int main() {
-    // 512 x 512 = ~134 million multiply-adds per run
-    const int N = 512;
-    std::cout << "Benchmarking " << N << "x" << N << " Matrix Multiplication...\n\n";
+    std::cout << "=== NEURVANA CPU KERNEL BENCHMARK (Median of 25 runs, 5 warmups) ===\n";
+#if defined(__clang__)
+    std::cout << "Compiler: Clang " << __clang_major__ << "." << __clang_minor__ << "\n";
+#elif defined(__GNUC__)
+    std::cout << "Compiler: GCC " << __GNUC__ << "." << __GNUC_MINOR__ << "\n";
+#endif
+    std::cout << "ISA flags: "
+#ifdef __AVX2__
+              << "AVX2 "
+#endif
+#ifdef __FMA__
+              << "FMA "
+#endif
+#ifdef __SSE4_2__
+              << "SSE4.2 "
+#endif
+              << "\n\n";
 
-    // 1. Setup Old 2D Matrices
-    Vec2D A_old(N, std::vector<float>(N, 1.5f));
-    Vec2D B_old(N, std::vector<float>(N, 2.5f));
+    std::cout << std::left
+              << std::setw(10) << "Size"
+              << std::setw(14) << "VV i-j-k(ms)"
+              << std::setw(14) << "VV i-k-j(ms)"
+              << std::setw(14) << "Flat i-k-j"
+              << std::setw(14) << "BitMatmul"
+              << std::setw(12) << "MaxDiff"
+              << "W_mem (FP32 -> 2-bit)\n";
+    std::cout << std::string(96, '-') << "\n";
 
-    // 2. Setup New Flat Tensors
-    Tensor A_new(N, N, 1.5f);
-    Tensor B_new(N, N, 2.5f);
+    std::mt19937 rng(42);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
 
-    // Warmup CPU caches
-    volatile float sink = 0.0f;
+    for (int N : {64, 128, 256, 512}) {
+        Tensor A(N, N), B(N, N);
+        VV Av(N, std::vector<float>(N)), Bv(N, std::vector<float>(N));
+        for (int i = 0; i < N; ++i) {
+            for (int j = 0; j < N; ++j) {
+                float va = dist(rng);
+                float vb = dist(rng);
+                A.at(i, j) = Av[i][j] = va;
+                B.at(i, j) = Bv[i][j] = vb;
+            }
+        }
+        BitTensor W_bit = BitTensor::from_float(B);
 
-    // --- Time Old 2D (i-j-k) ---
-    auto t1 = std::chrono::high_resolution_clock::now();
-    Vec2D C_old = multiply_old_2d(A_old, B_old);
-    auto t2 = std::chrono::high_resolution_clock::now();
-    sink += C_old[0][0];
+        // Correctness check between VV i-k-j and Flat i-k-j
+        VV ref = vv_matmul_ikj(Av, Bv);
+        Tensor flat = matmul(A, B);
+        float max_diff = 0.0f;
+        for (int i = 0; i < N; ++i) {
+            for (int j = 0; j < N; ++j) {
+                max_diff = std::max(max_diff, std::abs(ref[i][j] - flat.at(i, j)));
+            }
+        }
 
-    double ms_old = std::chrono::duration<double, std::milli>(t2 - t1).count();
+        double t_vv_ijk = median_ms([&]() { return vv_matmul_ijk(Av, Bv); });
+        double t_vv_ikj = median_ms([&]() { return vv_matmul_ikj(Av, Bv); });
+        double t_flat   = median_ms([&]() { return matmul(A, B); });
+        double t_bit    = median_ms([&]() { return bit_matmul(A, W_bit); });
 
-    // --- Time New Flat Tensor (i-k-j) ---
-    auto t3 = std::chrono::high_resolution_clock::now();
-    Tensor C_new = matmul(A_new, B_new);
-    auto t4 = std::chrono::high_resolution_clock::now();
-    sink += C_new.at(0, 0);
+        size_t fp32_bytes = static_cast<size_t>(N) * N * sizeof(float);
+        size_t bit_bytes  = W_bit.memory_bytes();
 
-    double ms_new = std::chrono::duration<double, std::milli>(t4 - t3).count();
+        std::cout << std::left << std::fixed << std::setprecision(3)
+                  << std::setw(10) << (std::to_string(N) + "x" + std::to_string(N))
+                  << std::setw(14) << t_vv_ijk
+                  << std::setw(14) << t_vv_ikj
+                  << std::setw(14) << t_flat
+                  << std::setw(14) << t_bit
+                  << std::scientific << std::setprecision(1) << std::setw(12) << max_diff
+                  << fp32_bytes << " B -> " << bit_bytes << " B\n";
+    }
 
-    // Calculate GFLOPS (2 * N^3 floating-point operations)
-    double ops = 2.0 * N * N * N;
-    double gflops_old = (ops / (ms_old / 1000.0)) / 1e9;
-    double gflops_new = (ops / (ms_new / 1000.0)) / 1e9;
-
-    std::cout << std::fixed << std::setprecision(2);
-    std::cout << "Old 2D (i-j-k)      : " << std::setw(8) << ms_old << " ms  (" << gflops_old << " GFLOPS)\n";
-    std::cout << "New Tensor (i-k-j)  : " << std::setw(8) << ms_new << " ms  (" << gflops_new << " GFLOPS)\n";
-    std::cout << "--------------------------------------------------\n";
-    std::cout << "Speedup             : " << (ms_old / ms_new) << "x faster!\n";
-
+    std::cout << "\nPeak RSS:" << read_peak_rss() << "\n";
     return 0;
 }

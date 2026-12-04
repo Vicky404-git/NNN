@@ -2,11 +2,20 @@
 """Train Neurvana in PyTorch (with BitNet STE) and export to binary .nnn format."""
 import argparse
 import math
+import random
 import struct
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+
+def set_seed(seed: int):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
 
 
 class ByteBPETokenizer:
@@ -189,6 +198,22 @@ def export_nnn(path: str, tok: ByteBPETokenizer, model: NeurvanaSLM):
             f.write(packed.tobytes())
 
 
+@torch.no_grad()
+def evaluate_val(model: NeurvanaSLM, val_ids: torch.Tensor, seq_len: int, vocab_size: int, device: str):
+    if len(val_ids) < 2:
+        return None
+    model.eval()
+    v_len = min(seq_len, len(val_ids) - 1)
+    losses = []
+    for start in range(0, len(val_ids) - v_len, v_len):
+        x = val_ids[start : start + v_len].unsqueeze(0).to(device)
+        y = val_ids[start + 1 : start + v_len + 1].unsqueeze(0).to(device)
+        logits = model(x)
+        losses.append(F.cross_entropy(logits.view(-1, vocab_size), y.view(-1)).item())
+    model.train()
+    return sum(losses) / len(losses) if losses else None
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--data", required=True, help="Path to training .txt corpus")
@@ -200,39 +225,60 @@ def main():
     p.add_argument("--batch-size", type=int, default=32)
     p.add_argument("--steps", type=int, default=1500)
     p.add_argument("--lr", type=float, default=3e-3)
+    p.add_argument("--val-split", type=float, default=0.1, help="Fraction of raw text held out for validation")
+    p.add_argument("--seed", type=int, default=42)
     args = p.parse_args()
+
+    set_seed(args.seed)
 
     with open(args.data, "r", encoding="utf-8") as f:
         text = f.read()
 
+    # Split raw text BEFORE training BPE merges to prevent validation leakage
+    if 0.0 < args.val_split < 1.0 and len(text) >= 20:
+        split_idx = max(4, int(len(text) * (1.0 - args.val_split)))
+        train_text = text[:split_idx]
+        val_text = text[split_idx:]
+    else:
+        train_text = text
+        val_text = ""
+
     tok = ByteBPETokenizer()
-    tok.train(text, args.merges)
-    ids = torch.tensor(tok.encode(text), dtype=torch.long)
-    assert len(ids) >= 4, "Corpus is too short to train!"
-    seq_len = min(args.seq_len, len(ids) - 2)
-    print(f"Encoded {len(ids)} tokens | vocab_size={len(tok.vocab)} | seq_len={seq_len}")
+    tok.train(train_text, args.merges)
+
+    train_ids = torch.tensor(tok.encode(train_text), dtype=torch.long)
+    val_ids = torch.tensor(tok.encode(val_text), dtype=torch.long) if val_text else torch.empty(0, dtype=torch.long)
+    assert len(train_ids) >= 4, "Training split is too short to train!"
+
+    seq_len = min(args.seq_len, len(train_ids) - 2)
+    print(
+        f"Seed={args.seed} | train_tokens={len(train_ids)} | val_tokens={len(val_ids)} "
+        f"| vocab={len(tok.vocab)} | seq_len={seq_len}"
+    )
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model = NeurvanaSLM(len(tok.vocab), args.d_model, args.hidden).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr)
 
     for step in range(1, args.steps + 1):
-        starts = torch.randint(0, len(ids) - seq_len - 1, (args.batch_size,))
-        x = torch.stack([ids[s : s + seq_len] for s in starts]).to(device)
-        y = torch.stack([ids[s + 1 : s + seq_len + 1] for s in starts]).to(device)
+        starts = torch.randint(0, len(train_ids) - seq_len - 1, (args.batch_size,))
+        x = torch.stack([train_ids[s : s + seq_len] for s in starts]).to(device)
+        y = torch.stack([train_ids[s + 1 : s + seq_len + 1] for s in starts]).to(device)
 
         logits = model(x)
         loss = F.cross_entropy(logits.view(-1, len(tok.vocab)), y.view(-1))
         opt.zero_grad()
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
         with torch.no_grad():
             model.W1.weight.clamp_(-1.0, 1.0)
             model.W2.weight.clamp_(-1.0, 1.0)
-        opt.step()
 
         if step == 1 or step % 100 == 0:
-            print(f"Step {step}/{args.steps} | Loss: {loss.item():.4f}")
+            val_loss = evaluate_val(model, val_ids, seq_len, len(tok.vocab), device)
+            val_str = f" | Val Loss: {val_loss:.4f}" if val_loss is not None else ""
+            print(f"Step {step}/{args.steps} | Train Loss: {loss.item():.4f}{val_str}")
 
     export_nnn(args.out, tok, model)
     print(f"Exported 2-bit checkpoint -> {args.out}")
