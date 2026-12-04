@@ -9,11 +9,32 @@ on:
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
+    env:
+      UV_INDEX_URL: https://download.pytorch.org/whl/cpu
+      UV_EXTRA_INDEX_URL: https://pypi.org/simple
+
     steps:
       - uses: actions/checkout@v4
 
-      - name: Compile and run unit + gradient tests
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Compile and run unit, gradient & parity tests
         run: make test
 
-      - name: Verify training and generation binary
-        run: make run
+      - name: Verify end-to-end training and generation binary
+        run: |
+          uv run --with torch --with numpy scripts/train_export.py \
+            --data data/poem.txt \
+            --out build/poem.nnn \
+            --merges 16 \
+            --d-model 16 \
+            --hidden 32 \
+            --steps 20 \
+            --val-split 0.0
+          ./build/neurvana --load build/poem.nnn --prompt "Thy soul" --temp 0 --steps 4 --no-browser
+
+      - name: Verify Clang++ build
+        run: make clean && make CXX=clang++
