@@ -26,15 +26,16 @@ jobs:
 
       - name: Verify end-to-end training and generation binary
         run: |
+          printf 'To be, or not to be, that is the question.\n%.0s' {1..8} > /tmp/ci_corpus.txt
           uv run --with torch --with numpy scripts/train_export.py \
-            --data data/poem.txt \
-            --out build/poem.nnn \
+            --data /tmp/ci_corpus.txt \
+            --out build/ci_test.nnn \
             --merges 16 \
             --d-model 16 \
             --hidden 32 \
             --steps 20 \
             --val-split 0.0
-          ./build/neurvana --load build/poem.nnn --prompt "Thy soul" --temp 0 --steps 4 --no-browser
+          ./build/neurvana --load build/ci_test.nnn --prompt "To be" --temp 0 --steps 4 --no-browser
 
       - name: Verify Clang++ build
         run: make clean && make CXX=clang++
