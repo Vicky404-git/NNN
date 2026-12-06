@@ -1,6 +1,6 @@
 # Neurvana (NNN)
 
-**Neurvana — Neural Networks Nexus.**
+**Neurvana — Neurvana Neural Network.**
 
 > **Neur**al + Nir**vana** — inspired by neural networks, Nirvana (the band), and the idea of building something from the ground up. With a playful nod to No Nut November.
 
